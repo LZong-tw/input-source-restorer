@@ -26,6 +26,7 @@ let bounceWindow: TimeInterval = 0.2
 let bounceGraceSeconds: TimeInterval = 5
 var bounceGraceUntil: Date = .distantPast
 var zhuyinAllowed = false
+var lastSwitchWasOwn = false
 let systemAuthBundleIDs: Set<String> = [
     "com.apple.loginwindow",
     "com.apple.SecurityAgent",
@@ -209,14 +210,17 @@ DistributedNotificationCenter.default().addObserver(
         log("TIS_OWN " + contextSnapshot("→ \(newID)", prevSource: prev))
         lastSwitchTime = Date()
         lastSwitchSourceID = newID
+        lastSwitchWasOwn = true
         if newID != ABC { lastNonAbcSourceID = newID }
         return
     }
 
     log("TIS " + contextSnapshot("→ \(newID)", prevSource: prev))
     let sincePrev = Date().timeIntervalSince(lastSwitchTime)
+    let prevWasOwn = lastSwitchWasOwn
     lastSwitchTime = Date()
     lastSwitchSourceID = newID
+    lastSwitchWasOwn = false
 
     if newID != ZHUYIN { zhuyinAllowed = false }
 
@@ -224,8 +228,9 @@ DistributedNotificationCenter.default().addObserver(
         if Date() < bounceGraceUntil {
             // Picked Zhuyin again right after we bounced it back: user means it.
             zhuyinAllowed = true
+            bounceGraceUntil = .distantPast
             log("BOUNCE_ALLOW user re-selected Zhuyin within \(Int(bounceGraceSeconds))s, honoring it")
-        } else if prev == SQUIRREL && sincePrev < bounceWindow {
+        } else if prev == SQUIRREL && !prevWasOwn && sincePrev < bounceWindow {
             bounceGraceUntil = Date().addingTimeInterval(bounceGraceSeconds)
             log("BOUNCE_FIX Squirrel→Zhuyin in \(String(format: "%.3f", sincePrev))s, reverting (re-select Zhuyin within \(Int(bounceGraceSeconds))s to keep it)")
             lastNonAbcSourceID = SQUIRREL
