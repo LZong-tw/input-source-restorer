@@ -27,6 +27,9 @@ let bounceGraceSeconds: TimeInterval = 5
 var bounceGraceUntil: Date = .distantPast
 var zhuyinAllowed = false
 var lastSwitchWasOwn = false
+var holderTimer: DispatchSourceTimer? = nil
+var holderProbeInFlight = false
+var lastHolderLogged = ""
 let systemAuthBundleIDs: Set<String> = [
     "com.apple.loginwindow",
     "com.apple.SecurityAgent",
@@ -127,6 +130,62 @@ func contextSnapshot(_ event: String, prevSource: String? = nil) -> String {
     let dt = String(format: "%.2f", Date().timeIntervalSince(lastSwitchTime))
     let prev = prevSource.map { ", prev=\($0)" } ?? ""
     return "[\(app.short)] secure=\(secure) Δt=\(dt)s\(prev) | \(event)"
+}
+
+// The Secure Input holder is not the frontmost app. Sample it while Secure Input is on
+// and log only when the answer changes. The CGSession dict is cheap; ioreg spawns a
+// process (~0.4s wall), so it runs in the background and the probe interval stays long.
+func cgsHolderPID() -> String {
+    let dict = CGSessionCopyCurrentDictionary() as? [String: Any] ?? [:]
+    return dict["kCGSSessionSecureInputPID"].map { "\($0)" } ?? "none"
+}
+
+func ioregHolder(completion: @escaping (String) -> Void) {
+    DispatchQueue.global(qos: .background).async {
+        let pipe = Pipe()
+        let task = Process()
+        task.launchPath = "/bin/sh"
+        task.arguments = ["-c", "pid=$(/usr/sbin/ioreg -l -w 0 | grep -o '\"kCGSSessionSecureInputPID\"=[0-9]*' | head -1 | grep -o '[0-9]*$'); [ -n \"$pid\" ] && echo \"$pid $(ps -p \"$pid\" -o comm= 2>/dev/null)\""]
+        task.standardOutput = pipe
+        task.standardError = Pipe()
+        var out = "none"
+        do {
+            try task.run()
+            task.waitUntilExit()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            let str = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !str.isEmpty { out = str }
+        } catch {}
+        DispatchQueue.main.async { completion(out) }
+    }
+}
+
+func probeHolder() {
+    guard !holderProbeInFlight else { return }
+    holderProbeInFlight = true
+    let cgs = cgsHolderPID()
+    ioregHolder { ioreg in
+        holderProbeInFlight = false
+        let key = "cgs=\(cgs) ioreg=\(ioreg)"
+        guard key != lastHolderLogged else { return }
+        lastHolderLogged = key
+        log("HOLDER \(key)")
+    }
+}
+
+func startHolderProbe() {
+    guard holderTimer == nil else { return }
+    lastHolderLogged = ""
+    let timer = DispatchSource.makeTimerSource(queue: .main)
+    timer.schedule(deadline: .now(), repeating: .seconds(10), leeway: .seconds(1))
+    timer.setEventHandler { probeHolder() }
+    timer.resume()
+    holderTimer = timer
+}
+
+func stopHolderProbe() {
+    holderTimer?.cancel()
+    holderTimer = nil
 }
 
 @discardableResult
@@ -263,14 +322,16 @@ pollTimer.setEventHandler {
         secureInputWasActive = true
         secureInputOwner = currentAppContext()
         savedBeforeSecure = lastNonAbcSourceID
+        startHolderProbe()
         snapshotActiveProcesses { processes in
-            log("SECURE_ON " + contextSnapshot("target=\(savedBeforeSecure ?? "nil") owner=[\(secureInputOwner?.short ?? "nil")] procs=[\(processes)]"))
+            log("SECURE_ON " + contextSnapshot("target=\(savedBeforeSecure ?? "nil") frontAtEdge=[\(secureInputOwner?.short ?? "nil")] procs=[\(processes)]"))
         }
     } else if !isSecure && secureInputWasActive {
         secureInputWasActive = false
         let currentID = currentSourceID() ?? "nil"
         let owner = secureInputOwner?.short ?? "nil"
-        log("SECURE_OFF " + contextSnapshot("current=\(currentID) target=\(savedBeforeSecure ?? "nil") owner=[\(owner)]"))
+        log("SECURE_OFF " + contextSnapshot("current=\(currentID) target=\(savedBeforeSecure ?? "nil") frontAtEdge=[\(owner)]"))
+        stopHolderProbe()
 
         if let target = savedBeforeSecure, currentID == ABC, target != currentID {
             consecutiveRestores = 0
@@ -332,7 +393,7 @@ enforceTimer.setEventHandler {
 
     lastRestoreAttempt = now
     consecutiveRestores += 1
-    let owner = secureInputOwner.map { " owner=[\($0.short)]" } ?? ""
+    let owner = secureInputOwner.map { " frontAtEdge=[\($0.short)]" } ?? ""
     log("ENFORCE " + contextSnapshot("restoring \(target) (consec=\(consecutiveRestores))\(owner)"))
     restoreSource(target, reason: "enforce")
 }
@@ -371,7 +432,7 @@ if let initial = currentSourceID(), initial != ABC {
     lastNonAbcSourceID = initial
     lastSwitchSourceID = initial
 }
-log("STARTED v13 (Squirrel→Zhuyin bounce fix with re-select escape) initial=\(currentSourceID() ?? "nil") tracked=\(lastNonAbcSourceID ?? "nil")")
+log("STARTED v14 (v13 + HOLDER probe during Secure Input) initial=\(currentSourceID() ?? "nil") tracked=\(lastNonAbcSourceID ?? "nil")")
 
 NSApplication.shared.setActivationPolicy(.accessory)
 CFRunLoopRun()
