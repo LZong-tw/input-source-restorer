@@ -30,6 +30,7 @@ var lastSwitchWasOwn = false
 var holderTimer: DispatchSourceTimer? = nil
 var holderProbeInFlight = false
 var lastHolderLogged = ""
+var holderIsSystem = false
 let systemAuthBundleIDs: Set<String> = [
     "com.apple.loginwindow",
     "com.apple.SecurityAgent",
@@ -132,12 +133,18 @@ func contextSnapshot(_ event: String, prevSource: String? = nil) -> String {
     return "[\(app.short)] secure=\(secure) Δt=\(dt)s\(prev) | \(event)"
 }
 
-// The Secure Input holder is not the frontmost app. Sample it while Secure Input is on
-// and log only when the answer changes. The CGSession dict is cheap; ioreg spawns a
-// process (~0.4s wall), so it runs in the background and the probe interval stays long.
-func cgsHolderPID() -> String {
-    let dict = CGSessionCopyCurrentDictionary() as? [String: Any] ?? [:]
-    return dict["kCGSSessionSecureInputPID"].map { "\($0)" } ?? "none"
+// The Secure Input holder is not the frontmost app. Ask ioreg who it is while Secure Input
+// is on and log only when the answer changes. (CGSessionCopyCurrentDictionary's copy of
+// the key just follows the frontmost app, so it is not used.) ioreg spawns a process
+// (~0.4s wall), so it runs in the background and the probe interval stays long.
+//
+// When a system process (loginwindow & co.) holds Secure Input and it never lets go, apps
+// like Chrome and Slack get stuck on ABC. In that case enforce restores anyway, unless the
+// flag file below exists.
+let noSystemHolderRestoreFlag = NSHomeDirectory() + "/.local/state/isr-no-secure-restore"
+
+func systemHolderRestoreActive() -> Bool {
+    holderIsSystem && !FileManager.default.fileExists(atPath: noSystemHolderRestoreFlag)
 }
 
 func ioregHolder(completion: @escaping (String) -> Void) {
@@ -163,13 +170,14 @@ func ioregHolder(completion: @escaping (String) -> Void) {
 func probeHolder() {
     guard !holderProbeInFlight else { return }
     holderProbeInFlight = true
-    let cgs = cgsHolderPID()
     ioregHolder { ioreg in
         holderProbeInFlight = false
-        let key = "cgs=\(cgs) ioreg=\(ioreg)"
-        guard key != lastHolderLogged else { return }
-        lastHolderLogged = key
-        log("HOLDER \(key)")
+        guard holderTimer != nil else { return }
+        let comm = ioreg.split(separator: " ", maxSplits: 1).dropFirst().first.map(String.init) ?? ""
+        holderIsSystem = comm.hasPrefix("/System/") || comm.hasPrefix("/usr/")
+        guard ioreg != lastHolderLogged else { return }
+        lastHolderLogged = ioreg
+        log("HOLDER \(ioreg) system=\(holderIsSystem)")
     }
 }
 
@@ -186,6 +194,7 @@ func startHolderProbe() {
 func stopHolderProbe() {
     holderTimer?.cancel()
     holderTimer = nil
+    holderIsSystem = false
 }
 
 @discardableResult
@@ -361,7 +370,8 @@ enforceTimer.setEventHandler {
         consecutiveRestores = 0
         return
     }
-    if isSecure || secureInputWasActive {
+    let systemHolder = systemHolderRestoreActive()
+    if (isSecure || secureInputWasActive) && !systemHolder {
         guard let owner = secureInputOwner else { return }
         guard !owner.isSystemAuth else { return }
         guard app != owner else { return }
@@ -393,7 +403,7 @@ enforceTimer.setEventHandler {
 
     lastRestoreAttempt = now
     consecutiveRestores += 1
-    let owner = secureInputOwner.map { " frontAtEdge=[\($0.short)]" } ?? ""
+    let owner = (secureInputOwner.map { " frontAtEdge=[\($0.short)]" } ?? "") + (systemHolder ? " holder=system" : "")
     log("ENFORCE " + contextSnapshot("restoring \(target) (consec=\(consecutiveRestores))\(owner)"))
     restoreSource(target, reason: "enforce")
 }
@@ -432,7 +442,7 @@ if let initial = currentSourceID(), initial != ABC {
     lastNonAbcSourceID = initial
     lastSwitchSourceID = initial
 }
-log("STARTED v14 (v13 + HOLDER probe during Secure Input) initial=\(currentSourceID() ?? "nil") tracked=\(lastNonAbcSourceID ?? "nil")")
+log("STARTED v15 (v14 + restore while a system process holds Secure Input; escape: \(noSystemHolderRestoreFlag)) initial=\(currentSourceID() ?? "nil") tracked=\(lastNonAbcSourceID ?? "nil")")
 
 NSApplication.shared.setActivationPolicy(.accessory)
 CFRunLoopRun()
