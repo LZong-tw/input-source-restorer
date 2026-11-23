@@ -31,6 +31,9 @@ var holderTimer: DispatchSourceTimer? = nil
 var holderProbeInFlight = false
 var lastHolderLogged = ""
 var holderIsSystem = false
+var holderPID: Int32? = nil
+var holderSince: Date = .distantPast
+var holderNotified = false
 let systemAuthBundleIDs: Set<String> = [
     "com.apple.loginwindow",
     "com.apple.SecurityAgent",
@@ -167,6 +170,40 @@ func ioregHolder(completion: @escaping (String) -> Void) {
     }
 }
 
+// A regular app holding Secure Input while something else is frontmost leaves the user
+// typing English into a dead IME. Say so once per episode instead of making them dig
+// through the log. Touch ~/.local/state/isr-no-notify to silence it.
+let noNotifyFlag = NSHomeDirectory() + "/.local/state/isr-no-notify"
+let stuckHolderSeconds: TimeInterval = 10
+
+func notifyUser(_ title: String, _ message: String) {
+    guard !FileManager.default.fileExists(atPath: noNotifyFlag) else { return }
+    let task = Process()
+    task.launchPath = "/usr/bin/osascript"
+    task.arguments = ["-e", "display notification \"\(message)\" with title \"\(title)\""]
+    task.standardOutput = Pipe()
+    task.standardError = Pipe()
+    try? task.run()
+}
+
+func checkStuckHolder(pid: Int32?, comm: String) {
+    guard pid != holderPID else { return checkStuckDuration(pid: pid, comm: comm) }
+    holderPID = pid
+    holderSince = Date()
+    holderNotified = false
+}
+
+func checkStuckDuration(pid: Int32?, comm: String) {
+    guard let pid, !holderIsSystem, !holderNotified else { return }
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier != pid else { return }
+    let held = Date().timeIntervalSince(holderSince)
+    guard held >= stuckHolderSeconds else { return }
+    holderNotified = true
+    let name = (comm as NSString).lastPathComponent
+    log("HOLDER_STUCK pid=\(pid) \(name) held=\(Int(held))s while not frontmost; quitting it releases Secure Input")
+    notifyUser("鼠鬚管被 Secure Input 擋住", "\(name) 在背景持有 Secure Input，輸入法會被強制英文。結束該 app 即可解除。")
+}
+
 func probeHolder() {
     guard !holderProbeInFlight else { return }
     holderProbeInFlight = true
@@ -175,6 +212,7 @@ func probeHolder() {
         guard holderTimer != nil else { return }
         let comm = ioreg.split(separator: " ", maxSplits: 1).dropFirst().first.map(String.init) ?? ""
         holderIsSystem = comm.hasPrefix("/System/") || comm.hasPrefix("/usr/")
+        checkStuckHolder(pid: ioreg.split(separator: " ").first.flatMap { Int32($0) }, comm: comm)
         guard ioreg != lastHolderLogged else { return }
         lastHolderLogged = ioreg
         log("HOLDER \(ioreg) system=\(holderIsSystem)")
@@ -195,6 +233,7 @@ func stopHolderProbe() {
     holderTimer?.cancel()
     holderTimer = nil
     holderIsSystem = false
+    holderPID = nil
 }
 
 @discardableResult
@@ -437,12 +476,20 @@ NSWorkspace.shared.notificationCenter.addObserver(
 }
 
 // Init
-FileManager.default.createFile(atPath: logPath, contents: nil)
+// Keep history across restarts: append, and roll the file over once it gets big.
+let logAttrs = try? FileManager.default.attributesOfItem(atPath: logPath)
+if let size = logAttrs?[.size] as? Int, size > 5_000_000 {
+    try? FileManager.default.removeItem(atPath: logPath + ".1")
+    try? FileManager.default.moveItem(atPath: logPath, toPath: logPath + ".1")
+}
+if !FileManager.default.fileExists(atPath: logPath) {
+    FileManager.default.createFile(atPath: logPath, contents: nil)
+}
 if let initial = currentSourceID(), initial != ABC {
     lastNonAbcSourceID = initial
     lastSwitchSourceID = initial
 }
-log("STARTED v15 (v14 + restore while a system process holds Secure Input; escape: \(noSystemHolderRestoreFlag)) initial=\(currentSourceID() ?? "nil") tracked=\(lastNonAbcSourceID ?? "nil")")
+log("STARTED v16 (v15 + persistent log + HOLDER_STUCK notice; escapes: \(noSystemHolderRestoreFlag), \(noNotifyFlag)) initial=\(currentSourceID() ?? "nil") tracked=\(lastNonAbcSourceID ?? "nil")")
 
 NSApplication.shared.setActivationPolicy(.accessory)
 CFRunLoopRun()
