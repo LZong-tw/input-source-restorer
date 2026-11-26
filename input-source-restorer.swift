@@ -272,7 +272,7 @@ func restoreSource(_ target: String, attempt: Int = 1, reason: String) -> Bool {
 
     let ok = selectSource(id: target)
     if ok {
-        log("RESTORED \(target) reason=\(reason) attempt=\(attempt)")
+        log("RESTORED \(target) reason=\(reason) attempt=\(attempt) front=\(currentAppContext().name)")
         return true
     } else if attempt < 3 {
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(attempt * 150)) {
@@ -296,6 +296,35 @@ func verifyRestoreAfterSecureOff(target: String, delayMs: Int) {
         log("VERIFY_RESTORE reason=secure_off+\(delayMs)ms current=\(current) target=\(target)")
         restoreSource(target, reason: "secure_off_verify_\(delayMs)ms")
     }
+}
+
+// A source selected while the unlock/auth UI is still frontmost may show as selected
+// without working in the app that gets focus next, so wait for that app. The cap keeps
+// us from leaving the user in ABC if the frontmost app never changes.
+let noUnlockDeferFlag = NSHomeDirectory() + "/.local/state/isr-no-unlock-defer"
+let unlockDeferCap: TimeInterval = 5
+
+func restoreAfterSecureOff(target: String, deadline: Date? = nil) {
+    // Secure Input came back while we waited: the next SECURE_OFF takes over.
+    if deadline != nil && (secureInputWasActive || IsSecureEventInputEnabled()) { return }
+
+    let app = currentAppContext()
+    if app.isSystemAuth && !FileManager.default.fileExists(atPath: noUnlockDeferFlag) {
+        if deadline == nil {
+            log("RESTORE_DEFER front=\(app.name) target=\(target) cap=\(Int(unlockDeferCap))s")
+        }
+        let limit = deadline ?? Date().addingTimeInterval(unlockDeferCap)
+        if Date() < limit {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(200)) {
+                restoreAfterSecureOff(target: target, deadline: limit)
+            }
+            return
+        }
+    }
+
+    restoreSource(target, reason: deadline == nil ? "secure_off" : "secure_off_deferred")
+    verifyRestoreAfterSecureOff(target: target, delayMs: 250)
+    verifyRestoreAfterSecureOff(target: target, delayMs: 750)
 }
 
 var mysterySwitchGeneration = 0
@@ -384,9 +413,7 @@ pollTimer.setEventHandler {
         if let target = savedBeforeSecure, currentID == ABC, target != currentID {
             consecutiveRestores = 0
             backoffUntil = .distantPast
-            restoreSource(target, reason: "secure_off")
-            verifyRestoreAfterSecureOff(target: target, delayMs: 250)
-            verifyRestoreAfterSecureOff(target: target, delayMs: 750)
+            restoreAfterSecureOff(target: target)
         }
         secureInputOwner = nil
     }
@@ -489,7 +516,7 @@ if let initial = currentSourceID(), initial != ABC {
     lastNonAbcSourceID = initial
     lastSwitchSourceID = initial
 }
-log("STARTED v16 (v15 + persistent log + HOLDER_STUCK notice; escapes: \(noSystemHolderRestoreFlag), \(noNotifyFlag)) initial=\(currentSourceID() ?? "nil") tracked=\(lastNonAbcSourceID ?? "nil")")
+log("STARTED v17 (v16 + defer unlock restore until a regular app is frontmost; escapes: \(noSystemHolderRestoreFlag), \(noNotifyFlag), \(noUnlockDeferFlag)) initial=\(currentSourceID() ?? "nil") tracked=\(lastNonAbcSourceID ?? "nil")")
 
 NSApplication.shared.setActivationPolicy(.accessory)
 CFRunLoopRun()
