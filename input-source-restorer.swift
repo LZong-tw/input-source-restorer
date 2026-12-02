@@ -19,13 +19,16 @@ var lastSwitchSourceID: String? = nil
 let ABC = "com.apple.keylayout.ABC"
 let SQUIRREL = "im.rime.inputmethod.Squirrel.Hant"
 let ZHUYIN = "com.apple.inputmethod.TCIM.Zhuyin"
+let CANGJIE = "com.apple.inputmethod.TCIM.Cangjie"
 
-// ⌃Space sometimes lands on Zhuyin a few dozen ms after passing through Squirrel.
-// We bounce that back; picking Zhuyin again within the grace period wins.
+// Switching to Squirrel sometimes lands on an Apple input method (Zhuyin, Cangjie) a few
+// dozen ms later. We bounce that back; picking the same one again within the grace period wins.
+let bounceTargets: Set<String> = [ZHUYIN, CANGJIE]
+var bounceGraceID: String? = nil
 let bounceWindow: TimeInterval = 0.2
 let bounceGraceSeconds: TimeInterval = 5
 var bounceGraceUntil: Date = .distantPast
-var zhuyinAllowed = false
+var appleAllowedID: String? = nil
 var lastSwitchWasOwn = false
 var holderTimer: DispatchSourceTimer? = nil
 var holderProbeInFlight = false
@@ -358,17 +361,19 @@ DistributedNotificationCenter.default().addObserver(
     lastSwitchSourceID = newID
     lastSwitchWasOwn = false
 
-    if newID != ZHUYIN { zhuyinAllowed = false }
+    if newID != appleAllowedID { appleAllowedID = nil }
 
-    if newID == ZHUYIN && !zhuyinAllowed {
-        if Date() < bounceGraceUntil {
-            // Picked Zhuyin again right after we bounced it back: user means it.
-            zhuyinAllowed = true
+    if bounceTargets.contains(newID) && newID != appleAllowedID {
+        let name = newID.components(separatedBy: ".").last ?? newID
+        if Date() < bounceGraceUntil && bounceGraceID == newID {
+            // Picked it again right after we bounced it back: user means it.
+            appleAllowedID = newID
             bounceGraceUntil = .distantPast
-            log("BOUNCE_ALLOW user re-selected Zhuyin within \(Int(bounceGraceSeconds))s, honoring it")
+            log("BOUNCE_ALLOW user re-selected \(name) within \(Int(bounceGraceSeconds))s, honoring it")
         } else if prev == SQUIRREL && !prevWasOwn && sincePrev < bounceWindow {
             bounceGraceUntil = Date().addingTimeInterval(bounceGraceSeconds)
-            log("BOUNCE_FIX Squirrel→Zhuyin in \(String(format: "%.3f", sincePrev))s, reverting (re-select Zhuyin within \(Int(bounceGraceSeconds))s to keep it)")
+            bounceGraceID = newID
+            log("BOUNCE_FIX Squirrel→\(name) in \(String(format: "%.3f", sincePrev))s, reverting (re-select \(name) within \(Int(bounceGraceSeconds))s to keep it)")
             lastNonAbcSourceID = SQUIRREL
             selectSource(id: SQUIRREL)
             return
@@ -516,7 +521,7 @@ if let initial = currentSourceID(), initial != ABC {
     lastNonAbcSourceID = initial
     lastSwitchSourceID = initial
 }
-log("STARTED v17 (v16 + defer unlock restore until a regular app is frontmost; escapes: \(noSystemHolderRestoreFlag), \(noNotifyFlag), \(noUnlockDeferFlag)) initial=\(currentSourceID() ?? "nil") tracked=\(lastNonAbcSourceID ?? "nil")")
+log("STARTED v18 (v17 + bounce fix also covers Cangjie; escapes: \(noSystemHolderRestoreFlag), \(noNotifyFlag), \(noUnlockDeferFlag)) initial=\(currentSourceID() ?? "nil") tracked=\(lastNonAbcSourceID ?? "nil")")
 
 NSApplication.shared.setActivationPolicy(.accessory)
 CFRunLoopRun()
