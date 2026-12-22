@@ -623,8 +623,10 @@ func settleShiftTaps() {
     }
 }
 
-let shiftTimer = DispatchSource.makeTimerSource(queue: .main)
-shiftTimer.schedule(deadline: .now(), repeating: .milliseconds(shiftPollMs), leeway: .milliseconds(5))
+// Without .strict macOS stretches this to ~55ms in a background process, long enough to miss
+// a quick letter and mistake Shift+letter for a lone tap.
+let shiftTimer = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+shiftTimer.schedule(deadline: .now(), repeating: .milliseconds(shiftPollMs), leeway: .milliseconds(1))
 shiftTimer.setEventHandler {
     let now = Date()
     let lag = max(0, now.timeIntervalSince(lastShiftPoll) - Double(shiftPollMs) / 1000)
@@ -665,7 +667,7 @@ if let initial = currentSourceID(), initial != ABC {
     lastNonAbcSourceID = initial
     lastSwitchSourceID = initial
 }
-log("STARTED v20 (v19 + system load and polling lag per Shift tap; escapes: \(noSystemHolderRestoreFlag), \(noNotifyFlag), \(noUnlockDeferFlag), \(noShiftLogFlag)) initial=\(currentSourceID() ?? "nil") tracked=\(lastNonAbcSourceID ?? "nil")")
+log("STARTED v21 (v20 + strict Shift polling; escapes: \(noSystemHolderRestoreFlag), \(noNotifyFlag), \(noUnlockDeferFlag), \(noShiftLogFlag)) initial=\(currentSourceID() ?? "nil") tracked=\(lastNonAbcSourceID ?? "nil")")
 
 NSApplication.shared.setActivationPolicy(.accessory)
 CFRunLoopRun()
