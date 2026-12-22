@@ -29,7 +29,7 @@
 - `loginwindow` / `SecurityAgent` 這類系統驗證視窗在最前景時不跟 macOS 搶輸入法；等 Secure Input 結束後再還原。
 - **只追蹤非 ABC 的輸入法** — TIS 切換到 ABC 發生在 Secure Input 啟動之前，直接記錄「啟動當下的輸入法」會剛好拿到 ABC。這個實作避開這個污染問題。
 
-- 鼠鬚管診斷：記錄每次單按 Shift（時間、長度、最前景 app），並對照鼠鬚管自己的 log，看有沒有真的切換中英文（先記 `SHIFT_TAP`，再記 `SHIFT_RESULT … toggled` 或 `NO_TOGGLE`）。不會辨識其他按鍵，Secure Input 期間也不記錄。要關閉就執行 `touch ~/.local/state/isr-no-shift-log`。
+- 鼠鬚管診斷：記錄每次單按 Shift（時間、長度、最前景 app、系統負載、輪詢延遲），並對照鼠鬚管自己的 log，看有沒有真的切換中英文（先記 `SHIFT_TAP`，再記 `SHIFT_RESULT … toggled` 或 `NO_TOGGLE`）。不會辨識其他按鍵，Secure Input 期間也不記錄。要關閉就執行 `touch ~/.local/state/isr-no-shift-log`。
 
 不需要輔助功能權限、不用鍵盤事件攔截。一個小型 Swift daemon。
 

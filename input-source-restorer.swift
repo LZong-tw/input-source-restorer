@@ -516,17 +516,21 @@ NSWorkspace.shared.notificationCenter.addObserver(
 let noShiftLogFlag = NSHomeDirectory() + "/.local/state/isr-no-shift-log"
 let rimeLogPath = NSTemporaryDirectory() + "rime.squirrel/rime.squirrel.INFO"
 let rimeTapLimit: TimeInterval = 0.5  // librime ignores a Shift held longer than this
+let shiftPollMs = 20
 let shiftToggleSlack: TimeInterval = 0.25
 
 struct ShiftTap {
     let down: Date
     let up: Date
     let rimeLog: String
+    let conditions: String
 }
 
 var shiftIsDown = false
 var shiftDownAt = Date()
 var shiftWasAlone = true
+var lastShiftPoll = Date()
+var shiftPollLag: TimeInterval = 0
 var pendingTaps: [ShiftTap] = []
 var rimeLogSeen: Date? = nil
 
@@ -542,6 +546,14 @@ func otherInputHeld() -> Bool {
     return (0..<128).contains { !modifierKeys.contains($0) && CGEventSource.keyState(state, key: $0) }
 }
 
+// Squirrel times a tap by when it handles the press and the release, so a stall between the
+// two can make a quick tap look too long. Our own worst polling delay hints at such stalls.
+func systemConditions() -> String {
+    var load = [0.0]
+    getloadavg(&load, 1)
+    return String(format: "load=%.1f lag=%dms", load[0], Int(shiftPollLag * 1000))
+}
+
 func shiftReleased(at up: Date) {
     guard shiftWasAlone,
           !IsSecureEventInputEnabled(),
@@ -549,10 +561,11 @@ func shiftReleased(at up: Date) {
           !FileManager.default.fileExists(atPath: noShiftLogFlag) else { return }
     let held = up.timeIntervalSince(shiftDownAt)
     let front = NSWorkspace.shared.frontmostApplication?.localizedName ?? "unknown"
+    let conditions = systemConditions()
     let note = held < rimeTapLimit ? "" : " too long to toggle"
-    log("SHIFT_TAP front=\(front) dur=\(Int(held * 1000))ms\(note)")
+    log("SHIFT_TAP front=\(front) dur=\(Int(held * 1000))ms \(conditions)\(note)")
     if held < rimeTapLimit {
-        pendingTaps.append(ShiftTap(down: shiftDownAt, up: up, rimeLog: rimeLogFile()))
+        pendingTaps.append(ShiftTap(down: shiftDownAt, up: up, rimeLog: rimeLogFile(), conditions: conditions))
     }
 }
 
@@ -605,14 +618,18 @@ func settleShiftTaps() {
         } else {
             return false
         }
-        log("SHIFT_RESULT tap=\(isoFormatter.string(from: tap.up)) \(result)")
+        log("SHIFT_RESULT tap=\(isoFormatter.string(from: tap.up)) \(result) \(tap.conditions)")
         return true
     }
 }
 
 let shiftTimer = DispatchSource.makeTimerSource(queue: .main)
-shiftTimer.schedule(deadline: .now(), repeating: .milliseconds(20), leeway: .milliseconds(5))
+shiftTimer.schedule(deadline: .now(), repeating: .milliseconds(shiftPollMs), leeway: .milliseconds(5))
 shiftTimer.setEventHandler {
+    let now = Date()
+    let lag = max(0, now.timeIntervalSince(lastShiftPoll) - Double(shiftPollMs) / 1000)
+    lastShiftPoll = now
+    if shiftIsDown { shiftPollLag = max(shiftPollLag, lag) }
     let flags = CGEventSource.flagsState(.combinedSessionState)
     let isDown = flags.contains(.maskShift)
     let othersDown = !flags.isDisjoint(with: [.maskCommand, .maskControl, .maskAlternate])
@@ -620,10 +637,11 @@ shiftTimer.setEventHandler {
     guard isDown != shiftIsDown else { return }
     shiftIsDown = isDown
     if isDown {
-        shiftDownAt = Date()
+        shiftDownAt = now
+        shiftPollLag = lag
         shiftWasAlone = !othersDown && !otherInputHeld()
     } else {
-        shiftReleased(at: Date())
+        shiftReleased(at: now)
     }
 }
 shiftTimer.resume()
@@ -647,7 +665,7 @@ if let initial = currentSourceID(), initial != ABC {
     lastNonAbcSourceID = initial
     lastSwitchSourceID = initial
 }
-log("STARTED v19 (v18 + Shift toggle diagnostics; escapes: \(noSystemHolderRestoreFlag), \(noNotifyFlag), \(noUnlockDeferFlag), \(noShiftLogFlag)) initial=\(currentSourceID() ?? "nil") tracked=\(lastNonAbcSourceID ?? "nil")")
+log("STARTED v20 (v19 + system load and polling lag per Shift tap; escapes: \(noSystemHolderRestoreFlag), \(noNotifyFlag), \(noUnlockDeferFlag), \(noShiftLogFlag)) initial=\(currentSourceID() ?? "nil") tracked=\(lastNonAbcSourceID ?? "nil")")
 
 NSApplication.shared.setActivationPolicy(.accessory)
 CFRunLoopRun()
