@@ -29,6 +29,8 @@ Any macOS Secure Input activation. Confirmed triggers:
 - Does not fight `loginwindow` / `SecurityAgent` while a system authentication prompt owns the foreground. It waits for Secure Input to turn off, then restores.
 - **Only tracks non-ABC sources** — TIS switches to ABC *before* Secure Input activates, so naively saving "current source at activation" gets ABC. This implementation avoids that contamination.
 
+- Diagnostics for Squirrel users: logs each lone Shift tap (time, duration, frontmost app) and whether Squirrel's own log shows the Chinese/English toggle it should have caused (`SHIFT_TAP`, then `SHIFT_RESULT … toggled` or `NO_TOGGLE`). Other keys are never identified, and nothing is recorded during Secure Input. Turn it off with `touch ~/.local/state/isr-no-shift-log`.
+
 No accessibility permission required. No keyboard event tap. One small Swift daemon.
 
 ## Install

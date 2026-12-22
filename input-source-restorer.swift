@@ -507,6 +507,132 @@ NSWorkspace.shared.notificationCenter.addObserver(
     log("APP_FOCUS [\(context.short)] Δt=\(String(format: "%.2f", dt))s_after_TIS")
 }
 
+// Diagnostic: Shift sometimes stops toggling Squirrel's Chinese/English mode in iTerm2.
+// Record lone Shift taps and check Squirrel's own log for the toggle each one should cause.
+// Polling the modifier state needs no permission; an event tap would, and an ad-hoc signed
+// binary may lose that grant on every rebuild. Only Shift is read, plus whether any key
+// or click came with it (never which), and nothing during Secure Input.
+// Touch ~/.local/state/isr-no-shift-log to turn it off.
+let noShiftLogFlag = NSHomeDirectory() + "/.local/state/isr-no-shift-log"
+let rimeLogPath = NSTemporaryDirectory() + "rime.squirrel/rime.squirrel.INFO"
+let rimeTapLimit: TimeInterval = 0.5  // librime ignores a Shift held longer than this
+let shiftToggleSlack: TimeInterval = 0.25
+
+struct ShiftTap {
+    let down: Date
+    let up: Date
+    let rimeLog: String
+}
+
+var shiftIsDown = false
+var shiftDownAt = Date()
+var shiftWasAlone = true
+var pendingTaps: [ShiftTap] = []
+var rimeLogSeen: Date? = nil
+
+func rimeLogFile() -> String {
+    URL(fileURLWithPath: rimeLogPath).resolvingSymlinksInPath().path
+}
+
+// The event counters lag by a few hundred ms, so look at what is held down right now.
+func otherInputHeld() -> Bool {
+    let state = CGEventSourceStateID.combinedSessionState
+    if CGEventSource.buttonState(state, button: .left) || CGEventSource.buttonState(state, button: .right) { return true }
+    let modifierKeys: ClosedRange<CGKeyCode> = 54...63
+    return (0..<128).contains { !modifierKeys.contains($0) && CGEventSource.keyState(state, key: $0) }
+}
+
+func shiftReleased(at up: Date) {
+    guard shiftWasAlone,
+          !IsSecureEventInputEnabled(),
+          currentSourceID() == SQUIRREL,
+          !FileManager.default.fileExists(atPath: noShiftLogFlag) else { return }
+    let held = up.timeIntervalSince(shiftDownAt)
+    let front = NSWorkspace.shared.frontmostApplication?.localizedName ?? "unknown"
+    let note = held < rimeTapLimit ? "" : " too long to toggle"
+    log("SHIFT_TAP front=\(front) dur=\(Int(held * 1000))ms\(note)")
+    if held < rimeTapLimit {
+        pendingTaps.append(ShiftTap(down: shiftDownAt, up: up, rimeLog: rimeLogFile()))
+    }
+}
+
+let rimeTimeFormatter: DateFormatter = {
+    let df = DateFormatter()
+    df.locale = Locale(identifier: "en_US_POSIX")
+    df.dateFormat = "yyyyMMdd HH:mm:ss.SSS"
+    return df
+}()
+
+// A session starting up also sets ascii_mode, right after reading the schema's switches.
+// Those are not toggles. Timestamps sort as text, so only lines since `start` get parsed.
+func parseRimeLog(_ text: String, since start: Date) -> (toggles: [Date], last: Date?) {
+    let startText = rimeTimeFormatter.string(from: start)
+    var toggles: [Date] = []
+    var last: Date? = nil
+    var sessionInit: Date = .distantPast
+    for line in text.split(separator: "\n") {
+        let stamp = line.dropFirst().prefix(21)
+        guard stamp >= startText, let time = rimeTimeFormatter.date(from: String(stamp)) else { continue }
+        last = time
+        if line.contains("found switch option: ascii_mode") {
+            sessionInit = time
+        } else if line.contains("updated option: ascii_mode"), time.timeIntervalSince(sessionInit) > 0.05 {
+            toggles.append(time)
+        }
+    }
+    return (toggles, last)
+}
+
+// Squirrel buffers its log for about 30s, so a missing toggle means nothing until the log
+// has moved past the tap.
+func settleShiftTaps() {
+    guard let oldest = pendingTaps.first else { return }
+    let current = rimeLogFile()
+    let modified = (try? FileManager.default.attributesOfItem(atPath: current))?[.modificationDate] as? Date
+    guard modified != rimeLogSeen || oldest.rimeLog != current else { return }
+    rimeLogSeen = modified
+    let data = FileManager.default.contents(atPath: current) ?? Data()
+    let (toggles, last) = parseRimeLog(String(decoding: data, as: UTF8.self), since: oldest.down)
+    pendingTaps.removeAll { tap in
+        let deadline = tap.up.addingTimeInterval(shiftToggleSlack)
+        let result: String
+        if tap.rimeLog != current {
+            result = "unknown (Squirrel restarted)"
+        } else if toggles.contains(where: { $0 >= tap.down && $0 <= deadline }) {
+            result = "toggled"
+        } else if let last = last, last > deadline {
+            result = "NO_TOGGLE"
+        } else {
+            return false
+        }
+        log("SHIFT_RESULT tap=\(isoFormatter.string(from: tap.up)) \(result)")
+        return true
+    }
+}
+
+let shiftTimer = DispatchSource.makeTimerSource(queue: .main)
+shiftTimer.schedule(deadline: .now(), repeating: .milliseconds(20), leeway: .milliseconds(5))
+shiftTimer.setEventHandler {
+    let flags = CGEventSource.flagsState(.combinedSessionState)
+    let isDown = flags.contains(.maskShift)
+    let othersDown = !flags.isDisjoint(with: [.maskCommand, .maskControl, .maskAlternate])
+    if isDown && shiftIsDown && shiftWasAlone && (othersDown || otherInputHeld()) { shiftWasAlone = false }
+    guard isDown != shiftIsDown else { return }
+    shiftIsDown = isDown
+    if isDown {
+        shiftDownAt = Date()
+        shiftWasAlone = !othersDown && !otherInputHeld()
+    } else {
+        shiftReleased(at: Date())
+    }
+}
+shiftTimer.resume()
+
+let shiftSettleTimer = DispatchSource.makeTimerSource(queue: .main)
+shiftSettleTimer.schedule(deadline: .now() + 10, repeating: .seconds(10), leeway: .seconds(1))
+shiftSettleTimer.setEventHandler { settleShiftTaps() }
+shiftSettleTimer.resume()
+
 // Init
 // Keep history across restarts: append, and roll the file over once it gets big.
 let logAttrs = try? FileManager.default.attributesOfItem(atPath: logPath)
@@ -521,7 +647,7 @@ if let initial = currentSourceID(), initial != ABC {
     lastNonAbcSourceID = initial
     lastSwitchSourceID = initial
 }
-log("STARTED v18 (v17 + bounce fix also covers Cangjie; escapes: \(noSystemHolderRestoreFlag), \(noNotifyFlag), \(noUnlockDeferFlag)) initial=\(currentSourceID() ?? "nil") tracked=\(lastNonAbcSourceID ?? "nil")")
+log("STARTED v19 (v18 + Shift toggle diagnostics; escapes: \(noSystemHolderRestoreFlag), \(noNotifyFlag), \(noUnlockDeferFlag), \(noShiftLogFlag)) initial=\(currentSourceID() ?? "nil") tracked=\(lastNonAbcSourceID ?? "nil")")
 
 NSApplication.shared.setActivationPolicy(.accessory)
 CFRunLoopRun()
